@@ -208,10 +208,29 @@ function calculateTotal(items) {
 // { id, arguments } and { id, function: { arguments } } depending on the
 // model provider. This crashed in production (TypeError: Cannot read
 // properties of undefined (reading 'items')) because only the flat shape
-// was handled. Logging the raw body so any future shape change shows up
-// in Render logs instead of a silent 500.
+// was handled. We log the SHAPE of each request (not the raw body, which
+// holds callers' names and phone numbers) so a future shape change still
+// shows up in Render logs instead of a silent 500.
+function logRequestShape(route, body) {
+  const calls = body?.message?.toolCallList;
+  const summary = {
+    route,
+    callId: body?.message?.call?.id || 'none',
+    toolCalls: Array.isArray(calls) ? calls.length : 'missing',
+    shapes: (Array.isArray(calls) ? calls : []).map((c) => {
+      const raw = c?.arguments ?? c?.function?.arguments;
+      return {
+        argsAt: c?.arguments !== undefined ? 'arguments' : (c?.function?.arguments !== undefined ? 'function.arguments' : 'none'),
+        argsType: typeof raw,
+        itemCount: Array.isArray(raw?.items) ? raw.items.length : undefined,
+      };
+    }),
+  };
+  console.info('tool request:', JSON.stringify(summary));
+}
+
 app.post('/calculate-total', (req, res) => {
-  console.log('calculate-total request body:', JSON.stringify(req.body));
+  logRequestShape('calculate-total', req.body);
 
   const toolCalls = req.body.message?.toolCallList || [];
 
@@ -489,7 +508,7 @@ async function placeOrder(args, info) {
 }
 
 app.post('/place-order', requireVapiSecret, async (req, res) => {
-  console.log('place-order request body:', JSON.stringify(req.body));
+  logRequestShape('place-order', req.body);
   const info = callInfo(req.body);
   const results = [];
   for (const call of getToolCalls(req.body)) {
