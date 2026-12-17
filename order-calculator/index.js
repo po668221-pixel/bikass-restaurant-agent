@@ -247,6 +247,322 @@ app.post('/calculate-total', (req, res) => {
   res.json({ results });
 });
 
+// ---------------------------------------------------------------------------
+// Orders to the kitchen + manager handoff (added Dec 2026)
+// ---------------------------------------------------------------------------
+// Env vars (set in Render -> your service -> Environment):
+//   TELEGRAM_BOT_TOKEN        token from @BotFather
+//   TELEGRAM_KITCHEN_CHAT_ID  id of the kitchen Telegram group (starts with -)
+//   TELEGRAM_MANAGER_CHAT_ID  optional: managers' group for callbacks/transfers
+//   GOOGLE_SERVICE_ACCOUNT_JSON  whole JSON key file of the service account
+//   ORDERS_SHEET_ID           spreadsheet id (needs tabs "Orders" and "Callbacks")
+//   VAPI_TOOL_SECRET          optional: shared secret Vapi sends as a Bearer token
+//   MANAGER_OPEN / MANAGER_CLOSE  optional, default 09:00 / 20:30 (Nigeria time)
+//   DRY_RUN=true              optional: print instead of sending (local testing)
+const { JWT } = require('google-auth-library');
+
+const TZ = 'Africa/Lagos';
+const DRY_RUN = process.env.DRY_RUN === 'true';
+const MANAGER_OPEN = process.env.MANAGER_OPEN || '09:00';
+const MANAGER_CLOSE = process.env.MANAGER_CLOSE || '20:30';
+
+// --- helpers ---------------------------------------------------------------
+
+function requireVapiSecret(req, res, next) {
+  const secret = process.env.VAPI_TOOL_SECRET;
+  if (!secret) return next(); // not set yet: open, like /calculate-total
+  if (req.get('authorization') === `Bearer ${secret}`) return next();
+  return res.status(401).json({ error: 'unauthorized' });
+}
+
+// Same tolerant parsing as /calculate-total: arguments can arrive flat or
+// under .function, and as an object or a JSON string.
+function getToolCalls(body) {
+  const list = body?.message?.toolCallList || [];
+  return list.map((call) => {
+    const raw = call.arguments ?? call.function?.arguments ?? {};
+    let args = raw;
+    if (typeof raw === 'string') {
+      try { args = JSON.parse(raw || '{}'); } catch (e) { args = null; }
+    }
+    return { id: call.id, args };
+  });
+}
+
+function callInfo(body) {
+  const call = body?.message?.call || {};
+  return { callId: call.id || 'web-or-test', callerId: call.customer?.number || '' };
+}
+
+function nigeriaNow() {
+  const d = new Date();
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false,
+    }).formatToParts(d).map((p) => [p.type, p.value])
+  );
+  const hour = parts.hour === '24' ? '00' : parts.hour;
+  return {
+    stamp: `${parts.year}-${parts.month}-${parts.day} ${hour}:${parts.minute}`,
+    minutes: Number(hour) * 60 + Number(parts.minute),
+  };
+}
+
+function toMinutes(hhmm) {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
+
+// "09:00" -> "9 AM", "20:30" -> "8:30 PM"
+function spokenTime(hhmm) {
+  let [h, m] = hhmm.split(':').map(Number);
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  h = h % 12 || 12;
+  return m ? `${h}:${String(m).padStart(2, '0')} ${ampm}` : `${h} ${ampm}`;
+}
+
+function managerAvailable() {
+  const now = nigeriaNow().minutes;
+  return now >= toMinutes(MANAGER_OPEN) && now < toMinutes(MANAGER_CLOSE);
+}
+
+// Turns what the caller said into one format: 0803 123 4567 -> 08031234567,
+// +234 803... -> 08031234567. Foreign numbers are kept as digits.
+function normalisePhone(input) {
+  let digits = String(input || '').replace(/\D/g, '');
+  if (digits.startsWith('234') && digits.length === 13) digits = '0' + digits.slice(3);
+  if (digits.length === 10 && /^[789]/.test(digits)) digits = '0' + digits;
+  if (digits.length < 10 || digits.length > 15) return null;
+  return digits;
+}
+
+function naira(n) {
+  return '₦' + n.toLocaleString('en-NG');
+}
+
+function spokenDigits(s) {
+  return String(s).split('').join(' ');
+}
+
+async function sendTelegram(chatId, text) {
+  if (!chatId) return false;
+  if (DRY_RUN) { console.log(`[DRY_RUN] Telegram to ${chatId}:\n${text}`); return true; }
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) { console.error('TELEGRAM_BOT_TOKEN is not set'); return false; }
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await r.json();
+    if (!data.ok) console.error('Telegram error:', JSON.stringify(data));
+    return Boolean(data.ok);
+  } catch (e) {
+    console.error('Telegram request failed:', e.message);
+    return false;
+  }
+}
+
+let sheetsClient = null;
+function getSheetsClient() {
+  if (sheetsClient) return sheetsClient;
+  const key = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);
+  sheetsClient = new JWT({
+    email: key.client_email,
+    key: key.private_key,
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+  return sheetsClient;
+}
+
+// RAW keeps phone numbers as text, so the leading 0 is not lost.
+async function appendRow(tab, values) {
+  if (DRY_RUN) { console.log(`[DRY_RUN] Sheet row to ${tab}:`, JSON.stringify(values)); return true; }
+  try {
+    const sheetId = process.env.ORDERS_SHEET_ID;
+    const range = encodeURIComponent(`${tab}!A1`);
+    await getSheetsClient().request({
+      url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      method: 'POST',
+      data: { values: [values] },
+      timeout: 8000,
+    });
+    return true;
+  } catch (e) {
+    console.error(`Sheet append to ${tab} failed:`, e.message);
+    return false;
+  }
+}
+
+// Remembers orders per call for 3 hours, so if the model calls place_order
+// twice with the same items, the kitchen only gets the order once.
+const recentOrders = new Map(); // callId -> [{ orderNo, itemsKey, total }]
+const usedOrderNos = new Map(); // orderNo -> time used
+
+function newOrderNo() {
+  const cutoff = Date.now() - 12 * 60 * 60 * 1000;
+  for (const [no, t] of usedOrderNos) if (t < cutoff) usedOrderNos.delete(no);
+  for (let i = 0; i < 50; i++) {
+    const no = String(100 + Math.floor(Math.random() * 900));
+    if (!usedOrderNos.has(no)) { usedOrderNos.set(no, Date.now()); return no; }
+  }
+  return String(Date.now()).slice(-4);
+}
+
+function rememberOrder(callId, entry) {
+  const list = recentOrders.get(callId) || [];
+  list.push({ ...entry, at: Date.now() });
+  recentOrders.set(callId, list);
+  const cutoff = Date.now() - 3 * 60 * 60 * 1000;
+  for (const [id, l] of recentOrders) if (l[l.length - 1].at < cutoff) recentOrders.delete(id);
+}
+
+// --- tool: place_order ------------------------------------------------------
+
+async function placeOrder(args, info) {
+  if (!args || !Array.isArray(args.items) || args.items.length === 0) {
+    return { error: 'No items received. Confirm the order with the caller and try again.' };
+  }
+  const name = String(args.customerName || '').trim();
+  if (!name) return { error: "Missing the caller's name. Ask for it, then call place_order again." };
+
+  const phone = normalisePhone(args.phoneNumber) || normalisePhone(info.callerId);
+  if (!phone) return { error: 'The phone number is not valid. Ask the caller to repeat it slowly, then call place_order again.' };
+
+  for (const it of args.items) {
+    const q = Number(it.quantity);
+    if (!Number.isInteger(q) || q < 1 || q > 50) {
+      return { error: `The quantity for ${it.name} is not clear. Confirm it with the caller.` };
+    }
+  }
+
+  const { total, lineItems, unknown } = calculateTotal(args.items);
+  if (unknown.length > 0) {
+    return { error: `These items are not on the menu: ${unknown.join(', ')}. Ask the caller to clarify, then call place_order again.` };
+  }
+
+  const itemsKey = lineItems.map((l) => `${l.quantity}x${l.name}`).sort().join('|');
+  const earlier = recentOrders.get(info.callId) || [];
+  if (info.callId !== 'web-or-test') {
+    const dup = earlier.find((o) => o.itemsKey === itemsKey);
+    if (dup) {
+      return { ok: `This order was already placed as order number ${spokenDigits(dup.orderNo)}. Do not place it again. Tell the caller their order number.` };
+    }
+  }
+  const addOnTo = info.callId !== 'web-or-test' && earlier.length ? earlier[earlier.length - 1].orderNo : '';
+
+  const orderNo = newOrderNo();
+  const when = nigeriaNow().stamp;
+  const notes = [String(args.notes || '').trim(), addOnTo ? `ADD-ON to order #${addOnTo}` : '']
+    .filter(Boolean).join(' | ');
+  const itemsText = lineItems.map((l) => `${l.quantity} x ${l.name}`).join(', ');
+
+  const telegramText = [
+    `NEW ORDER #${orderNo} (pickup)${addOnTo ? ` - ADD-ON to #${addOnTo}` : ''}`,
+    `Name: ${name}`,
+    `Phone: ${phone}`,
+    '',
+    ...lineItems.map((l) => `${l.quantity} x ${l.name}  ${naira(l.subtotal)}`),
+    '',
+    `TOTAL: ${naira(total)}`,
+    notes ? `Notes: ${notes}` : null,
+    `Time: ${when} (Nigeria)`,
+  ].filter((line) => line !== null).join('\n');
+
+  const sentToKitchen = await sendTelegram(process.env.TELEGRAM_KITCHEN_CHAT_ID, telegramText);
+  const status = sentToKitchen ? 'New' : 'NOT SENT TO KITCHEN - call kitchen';
+  const logged = await appendRow('Orders', [orderNo, when, name, phone, itemsText, total, status, notes, info.callId]);
+
+  if (!sentToKitchen && !logged) {
+    console.error('ORDER NOT DELIVERED ANYWHERE:', JSON.stringify({ orderNo, when, name, phone, itemsText, total, notes }));
+    return { error: 'The order could not be sent to the kitchen right now. Apologise and tell the caller a team member will call them back shortly to confirm the order. Do not give an order number.' };
+  }
+
+  rememberOrder(info.callId, { orderNo, itemsKey, total });
+  return {
+    ok: `Order placed. Order number: ${spokenDigits(orderNo)}. Total: ${totalToNairaWords(total)}. ` +
+      'Tell the caller their order number, that it is a pickup order, and that they pay on pickup.',
+  };
+}
+
+app.post('/place-order', requireVapiSecret, async (req, res) => {
+  console.log('place-order request body:', JSON.stringify(req.body));
+  const info = callInfo(req.body);
+  const results = [];
+  for (const call of getToolCalls(req.body)) {
+    let out;
+    try { out = await placeOrder(call.args, info); }
+    catch (e) { console.error('place-order crashed:', e); out = { error: 'Something went wrong placing the order. Tell the caller a team member will call them back shortly.' }; }
+    // Errors go in `result` with an "Error:" prefix, the same way /calculate-total
+    // does it, because that is the format already tested on live calls.
+    results.push({ toolCallId: call.id, result: out.error ? `Error: ${out.error}` : out.ok });
+  }
+  res.status(200).json({ results }); // Vapi ignores anything that is not 200
+});
+
+// --- tool: check_manager_available -------------------------------------------
+// Called before any transfer. During manager hours it gives the managers a
+// heads-up on Telegram and logs the caller, so a missed transfer can still be
+// called back.
+
+app.post('/manager-status', requireVapiSecret, async (req, res) => {
+  const info = callInfo(req.body);
+  const when = nigeriaNow().stamp;
+  const results = [];
+  for (const call of getToolCalls(req.body)) {
+    const reason = String(call.args?.reason || 'not given').trim();
+    if (managerAvailable()) {
+      const caller = normalisePhone(info.callerId) || 'unknown (web call)';
+      await Promise.all([
+        sendTelegram(process.env.TELEGRAM_MANAGER_CHAT_ID,
+          `TRANSFER COMING NOW\nCaller: ${caller}\nReason: ${reason}\nIf you miss it, please call them back.`),
+        appendRow('Callbacks', [when, '', caller, reason, 'Transferred - call back if missed', info.callId]),
+      ]);
+      results.push({ toolCallId: call.id, result: 'MANAGER_AVAILABLE. Tell the caller you are connecting them to a manager now, then use the transferCall tool.' });
+    } else {
+      results.push({ toolCallId: call.id, result: `AFTER_HOURS. Managers take calls from ${spokenTime(MANAGER_OPEN)} to ${spokenTime(MANAGER_CLOSE)} Nigeria time. Do not transfer. Take the caller's name and phone number and the reason, then call log_callback.` });
+    }
+  }
+  res.status(200).json({ results });
+});
+
+// --- tool: log_callback --------------------------------------------------------
+
+app.post('/log-callback', requireVapiSecret, async (req, res) => {
+  const info = callInfo(req.body);
+  const now = nigeriaNow();
+  const results = [];
+  for (const call of getToolCalls(req.body)) {
+    const a = call.args || {};
+    const name = String(a.customerName || '').trim() || 'not given';
+    const phone = normalisePhone(a.phoneNumber) || normalisePhone(info.callerId);
+    if (!phone) {
+      results.push({ toolCallId: call.id, result: 'Error: The phone number is not valid. Ask the caller to repeat it slowly, then call log_callback again.' });
+      continue;
+    }
+    const reason = String(a.reason || 'not given').trim();
+    const [logged, alerted] = await Promise.all([
+      appendRow('Callbacks', [now.stamp, name, phone, reason, 'To call back', info.callId]),
+      sendTelegram(process.env.TELEGRAM_MANAGER_CHAT_ID,
+        `CALLBACK REQUEST\nName: ${name}\nPhone: ${phone}\nReason: ${reason}\nTime: ${now.stamp} (Nigeria)`),
+    ]);
+    if (!logged && !alerted) {
+      console.error('CALLBACK NOT SAVED:', JSON.stringify({ name, phone, reason }));
+      results.push({ toolCallId: call.id, result: 'Error: The callback could not be saved. Apologise and ask the caller to call back during opening hours.' });
+      continue;
+    }
+    const open = spokenTime(MANAGER_OPEN);
+    let whenText = 'shortly';
+    if (now.minutes >= toMinutes(MANAGER_CLOSE)) whenText = `tomorrow morning after ${open}`;
+    else if (now.minutes < toMinutes(MANAGER_OPEN)) whenText = `this morning after ${open}`;
+    results.push({ toolCallId: call.id, result: `Callback saved. Tell the caller a manager will call them back ${whenText}.` });
+  }
+  res.status(200).json({ results });
+});
+
 // Lightweight target for an external keep-alive pinger (e.g. cron-job.org)
 // hitting this every ~10-14 minutes, so Render's free-tier instance doesn't
 // fully spin down between real calls and cause a cold-start timeout on
