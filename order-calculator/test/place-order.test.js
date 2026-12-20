@@ -144,7 +144,7 @@ test('POST /place-order', async (t) => {
     // Same items in a different order still count as the same order.
     const again = { ...goodOrder, items: [...goodOrder.items].reverse() };
     const second = resultOf(await place(again, { callId }));
-    assert.equal(second, `This order was already placed as order number ${orderNo}. Do not place it again. Tell the caller their order number.`);
+    assert.equal(second, `This order was already placed as order number ${orderNo}. Do not place it again. Tell the caller their order number. Only if the caller clearly asks for a second, separate order of the same items, confirm that with them, then call place_order again with repeatOrder set to true.`);
     assert.equal(fakes.telegram.length, 1);
     assert.equal(fakes.sheetRows.length, 1);
   });
@@ -160,18 +160,64 @@ test('POST /place-order', async (t) => {
   });
 
   await t.test('web and test calls are never treated as duplicates', async () => {
-    const body = { message: { toolCallList: [{ id: 'w', arguments: goodOrder }] } };
-    await srv.post('/place-order', body);
-    await srv.post('/place-order', body);
+    await srv.post('/place-order', { message: { toolCallList: [{ id: 'w1', arguments: goodOrder }] } });
+    await srv.post('/place-order', { message: { toolCallList: [{ id: 'w2', arguments: goodOrder }] } });
     assert.equal(fakes.telegram.length, 2);
     assert.equal(fakes.sheetRows[1].values[7], '');
   });
 
-  await t.test('still logs the order when Telegram fails', async () => {
-    fakes.telegramOk = false;
+  await t.test('if the kitchen group fails, the managers get the order to pass on', async () => {
+    fakes.telegramFailChats.add('-100kitchen');
     const r = await place(goodOrder);
     assert.match(resultOf(r), /^Order placed/);
-    assert.equal(fakes.sheetRows[0].values[6], 'NOT SENT TO KITCHEN - call kitchen');
+    assert.equal(fakes.telegram.length, 1);
+    assert.equal(fakes.telegram[0].chatId, '-100manager');
+    assert.match(fakes.telegram[0].text, /^KITCHEN DID NOT GET THIS ORDER\./);
+    assert.match(fakes.telegram[0].text, /NEW ORDER #\d+ \(pickup\)/);
+    assert.equal(fakes.sheetRows[0].values[6], 'SENT TO MANAGERS ONLY - pass to kitchen');
+  });
+
+  await t.test('if no Telegram group gets it, the caller is not told it is placed', async () => {
+    fakes.telegramOk = false;
+    const r = await place(goodOrder);
+    assert.match(resultOf(r), /^Error: The order could not be sent to the kitchen right now/);
+    assert.doesNotMatch(resultOf(r), /Order number/);
+    assert.equal(fakes.sheetRows[0].values[6], 'NOT SENT - call the customer back');
+  });
+
+  await t.test('an order that failed can be placed again once Telegram works', async () => {
+    const callId = newCallId();
+    fakes.telegramOk = false;
+    await place(goodOrder, { callId });
+    fakes.telegramOk = true;
+    const r = await place(goodOrder, { callId });
+    assert.match(resultOf(r), /^Order placed/);
+    assert.equal(fakes.telegram.length, 1);
+  });
+
+  await t.test('a repeat of the same items needs repeatOrder before it is placed', async () => {
+    const callId = newCallId();
+    await place(goodOrder, { callId });
+    const blocked = resultOf(await place(goodOrder, { callId }));
+    assert.match(blocked, /call place_order again with repeatOrder set to true\.$/);
+    assert.equal(fakes.telegram.length, 1);
+    const second = resultOf(await place({ ...goodOrder, repeatOrder: true }, { callId }));
+    assert.match(second, /^Order placed/);
+    assert.equal(fakes.telegram.length, 2);
+    assert.match(fakes.telegram[1].text, / - ADD-ON to #/);
+    // repeatOrder must be exactly true, not "yes"
+    const third = resultOf(await place({ ...goodOrder, repeatOrder: 'yes' }, { callId }));
+    assert.match(third, /^This order was already placed/);
+    assert.equal(fakes.telegram.length, 2);
+  });
+
+  await t.test('the same tool call sent twice gets the same answer and one kitchen message', async () => {
+    const body = toolCall(goodOrder, { id: 'replayed', callId: newCallId() });
+    const first = await srv.post('/place-order', body);
+    const second = await srv.post('/place-order', body);
+    assert.equal(second.json.results[0].result, first.json.results[0].result);
+    assert.equal(fakes.telegram.length, 1);
+    assert.equal(fakes.sheetRows.length, 1);
   });
 
   await t.test('still counts as placed when only the sheet fails', async () => {

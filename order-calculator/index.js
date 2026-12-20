@@ -1,6 +1,7 @@
 const express = require('express');
 const app = express();
-app.use(express.json());
+// Vapi tool calls are small. A tight limit stops oversized requests early.
+app.use(express.json({ limit: '50kb' }));
 
 // Single source of truth for prices. This table is hand-derived from
 // restaurant_menu.xlsx / bikass_agent_system_prompt.md at the repo root.
@@ -235,6 +236,8 @@ function logRequestShape(route, body) {
 // Prices always come from PRICES above. Nothing the model or caller sends
 // (a price, a total, a fee) is ever used, only item names and quantities.
 const MAX_QTY_PER_ITEM = 50;
+// Vapi sends one tool call per request in practice; anything past this is ignored.
+const MAX_TOOL_CALLS = 5;
 const MAX_ORDER_LINES = 30;
 
 // A quantity must be a whole number, sent as a number or as plain digits.
@@ -303,7 +306,7 @@ app.post('/calculate-total', requireVapiSecret, (req, res) => {
   logRequestShape('calculate-total', req.body);
 
   const list = req.body?.message?.toolCallList;
-  const toolCalls = (Array.isArray(list) ? list : []).filter((c) => c && typeof c === 'object');
+  const toolCalls = (Array.isArray(list) ? list : []).filter((c) => c && typeof c === 'object').slice(0, MAX_TOOL_CALLS);
 
   const results = toolCalls.map((call) => {
     const rawArgs = call.arguments ?? call.function?.arguments;
@@ -391,7 +394,7 @@ function requireVapiSecret(req, res, next) {
 // under .function, and as an object or a JSON string.
 function getToolCalls(body) {
   const list = body?.message?.toolCallList;
-  return (Array.isArray(list) ? list : []).filter((c) => c && typeof c === 'object').map((call) => {
+  return (Array.isArray(list) ? list : []).filter((c) => c && typeof c === 'object').slice(0, MAX_TOOL_CALLS).map((call) => {
     const raw = call.arguments ?? call.function?.arguments ?? {};
     let args = raw;
     if (typeof raw === 'string') {
@@ -464,25 +467,44 @@ function spokenDigits(s) {
   return String(s).split('').join(' ');
 }
 
-async function sendTelegram(chatId, text) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const NEVER_CONNECTED = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
+
+// Sends one Telegram message, giving up by `deadline`. It tries a second
+// time only when Telegram clearly did not send it (it answered with a rate
+// limit or a server error, or the connection never opened). It never tries
+// again after a timeout or a dropped connection, because the first message
+// may have arrived, and a second copy could get an order cooked twice.
+async function sendTelegram(chatId, text, { deadline = Date.now() + 10000 } = {}) {
   if (!chatId) return false;
   if (DRY_RUN) { console.log(`[DRY_RUN] Telegram to ${chatId}:\n${text}`); return true; }
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) { console.error('TELEGRAM_BOT_TOKEN is not set'); return false; }
-  try {
-    const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text }),
-      signal: AbortSignal.timeout(8000),
-    });
-    const data = await r.json();
-    if (!data.ok) console.error('Telegram error:', JSON.stringify(data));
-    return Boolean(data.ok);
-  } catch (e) {
-    console.error('Telegram request failed:', e.message);
-    return false;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const timeLeft = deadline - Date.now();
+    if (timeLeft < 1000) return false;
+    let retry = false;
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: chatId, text }),
+        signal: AbortSignal.timeout(Math.min(5000, timeLeft)),
+      });
+      let data;
+      try { data = await r.json(); } catch (e) { data = { ok: false, error_code: r.status }; }
+      if (data.ok) return true;
+      console.error('Telegram error:', JSON.stringify({ error_code: data.error_code, description: data.description }));
+      retry = data.error_code === 429 || data.error_code >= 500;
+      if (retry) await sleep(Math.min(1500, (Number(data.parameters?.retry_after) || 0.5) * 1000));
+    } catch (e) {
+      console.error('Telegram request failed:', e.message);
+      retry = NEVER_CONNECTED.has(e.cause?.code);
+      if (retry) await sleep(500);
+    }
+    if (!retry) return false;
   }
+  return false;
 }
 
 let sheetsClient = null;
@@ -498,7 +520,7 @@ function getSheetsClient() {
 }
 
 // RAW keeps phone numbers as text, so the leading 0 is not lost.
-async function appendRow(tab, values) {
+async function appendRow(tab, values, { timeoutMs = 6000 } = {}) {
   if (DRY_RUN) { console.log(`[DRY_RUN] Sheet row to ${tab}:`, JSON.stringify(values)); return true; }
   try {
     const sheetId = process.env.ORDERS_SHEET_ID;
@@ -507,7 +529,7 @@ async function appendRow(tab, values) {
       url: `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
       method: 'POST',
       data: { values: [values] },
-      timeout: 8000,
+      timeout: timeoutMs,
     });
     return true;
   } catch (e) {
@@ -608,11 +630,14 @@ function forgetOrdersForTests() {
   recentOrders.clear();
   usedOrderNos.clear();
   sheetChecked.clear();
+  answeredToolCalls.clear();
+  managerAlerts.clear();
 }
 
 // --- tool: place_order ------------------------------------------------------
 
 async function placeOrder(args, info) {
+  const started = Date.now();
   const checked = normaliseItems(args?.items);
   if (checked.error) return { error: ORDER_ERRORS[checked.error.kind](checked.error.name) };
 
@@ -632,8 +657,15 @@ async function placeOrder(args, info) {
   const earlier = recentOrders.get(info.callId) || [];
   if (info.callId !== 'web-or-test') {
     const dup = earlier.find((o) => o.itemsKey === itemsKey);
-    if (dup) {
-      return { ok: `This order was already placed as order number ${spokenDigits(dup.orderNo)}. Do not place it again. Tell the caller their order number.` };
+    // The same items again in one call is almost always the model sending
+    // the order twice. A caller who really wants a second, separate order of
+    // the same items can still get it: Ada confirms, then sends repeatOrder.
+    if (dup && args.repeatOrder !== true) {
+      return {
+        ok: `This order was already placed as order number ${spokenDigits(dup.orderNo)}. Do not place it again. ` +
+          'Tell the caller their order number. Only if the caller clearly asks for a second, separate order of ' +
+          'the same items, confirm that with them, then call place_order again with repeatOrder set to true.',
+      };
     }
   }
   const addOnTo = info.callId !== 'web-or-test' && earlier.length ? earlier[earlier.length - 1].orderNo : '';
@@ -662,12 +694,27 @@ async function placeOrder(args, info) {
     `Time: ${when} (Nigeria)`,
   ].filter((line) => line !== null).join('\n');
 
-  const sentToKitchen = await sendTelegram(process.env.TELEGRAM_KITCHEN_CHAT_ID, telegramText);
-  const status = sentToKitchen ? 'New' : 'NOT SENT TO KITCHEN - call kitchen';
-  const logged = await appendRow('Orders', [orderNo, when, sheetSafe(name), phone, itemsText, total, status, sheetSafe(notes), info.callId]);
+  // Vapi waits 20 seconds for an answer. Each step gets a share of that,
+  // so the caller always hears back, and the sheet is always tried.
+  const sendBy = started + 15000;
+  let delivered = await sendTelegram(process.env.TELEGRAM_KITCHEN_CHAT_ID, telegramText, { deadline: sendBy - 4000 });
+  let status = 'New';
+  if (!delivered) {
+    // The kitchen group didn't get it: ask the managers to pass it on.
+    delivered = await sendTelegram(process.env.TELEGRAM_MANAGER_CHAT_ID,
+      `KITCHEN DID NOT GET THIS ORDER. Please pass it to the kitchen now (check it is not already being cooked).\n\n${telegramText}`,
+      { deadline: sendBy });
+    status = delivered ? 'SENT TO MANAGERS ONLY - pass to kitchen' : 'NOT SENT - call the customer back';
+  }
+  const logged = await appendRow('Orders',
+    [orderNo, when, sheetSafe(name), phone, itemsText, total, status, sheetSafe(notes), info.callId],
+    { timeoutMs: Math.max(1500, Math.min(6000, started + 18500 - Date.now())) });
 
-  if (!sentToKitchen && !logged) {
-    console.error('ORDER NOT DELIVERED ANYWHERE:', JSON.stringify({ orderNo, when, name, phone, itemsText, total, notes }));
+  // Nobody who cooks or manages saw it, so the caller must not be told the
+  // order is placed. The sheet row (or, failing that, this log line) lets a
+  // team member call them back.
+  if (!delivered) {
+    if (!logged) console.error('ORDER NOT DELIVERED ANYWHERE:', JSON.stringify({ orderNo, when, name, phone, itemsText, total, notes }));
     return { error: 'The order could not be sent to the kitchen right now. Apologise and tell the caller a team member will call them back shortly to confirm the order. Do not give an order number.' };
   }
 
@@ -678,17 +725,27 @@ async function placeOrder(args, info) {
   };
 }
 
+// If Vapi ever sends the same tool call twice (same id), it gets the first
+// answer back and nothing is sent to the kitchen again.
+const answeredToolCalls = new Map(); // toolCallId -> { result, at }
+
 app.post('/place-order', requireVapiSecret, async (req, res) => {
   logRequestShape('place-order', req.body);
   const info = callInfo(req.body);
   const results = [];
+  const cutoff = Date.now() - 3 * 60 * 60 * 1000;
+  for (const [id, a] of answeredToolCalls) if (a.at < cutoff) answeredToolCalls.delete(id);
   for (const call of getToolCalls(req.body)) {
+    const seen = call.id && answeredToolCalls.get(call.id);
+    if (seen) { results.push({ toolCallId: call.id, result: seen.result }); continue; }
     let out;
     try { out = await placeOrder(call.args, info); }
     catch (e) { console.error('place-order crashed:', e); out = { error: 'Something went wrong placing the order. Tell the caller a team member will call them back shortly.' }; }
     // Errors go in `result` with an "Error:" prefix, the same way /calculate-total
     // does it, because that is the format already tested on live calls.
-    results.push({ toolCallId: call.id, result: out.error ? `Error: ${out.error}` : out.ok });
+    const result = out.error ? `Error: ${out.error}` : out.ok;
+    if (call.id) answeredToolCalls.set(call.id, { result, at: Date.now() });
+    results.push({ toolCallId: call.id, result });
   }
   res.status(200).json({ results }); // Vapi ignores anything that is not 200
 });
@@ -698,7 +755,11 @@ app.post('/place-order', requireVapiSecret, async (req, res) => {
 // heads-up on Telegram and logs the caller, so a missed transfer can still be
 // called back.
 
+const managerAlerts = new Map(); // callId -> time of last heads-up
+
 app.post('/manager-status', requireVapiSecret, async (req, res) => {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  for (const [id, t] of managerAlerts) if (t < cutoff) managerAlerts.delete(id);
   const info = callInfo(req.body);
   const when = nigeriaNow().stamp;
   const results = [];
@@ -706,7 +767,12 @@ app.post('/manager-status', requireVapiSecret, async (req, res) => {
     const reason = cleanText(call.args?.reason, 200) || 'not given';
     if (managerAvailable()) {
       const caller = normalisePhone(info.callerId) || 'unknown (web call)';
-      await Promise.all([
+      // One heads-up per call every 10 minutes, so a looping call can't
+      // flood the managers' group or the sheet.
+      const last = managerAlerts.get(info.callId);
+      const fresh = info.callId === 'web-or-test' || !last || Date.now() - last > 10 * 60 * 1000;
+      if (fresh) managerAlerts.set(info.callId, Date.now());
+      if (fresh) await Promise.all([
         sendTelegram(process.env.TELEGRAM_MANAGER_CHAT_ID,
           `TRANSFER COMING NOW\nCaller: ${caller}\nReason: ${reason}\nIf you miss it, please call them back.`),
         appendRow('Callbacks', [when, '', caller, sheetSafe(reason), 'Transferred - call back if missed', info.callId]),
@@ -776,6 +842,7 @@ module.exports = {
   sheetSafe,
   itemsKeyFromText,
   forgetOrdersForTests,
+  sendTelegram,
   numberToWords,
   totalToNairaWords,
   normalisePhone,

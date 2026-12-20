@@ -93,7 +93,7 @@ test('duplicate check after a restart in the middle of a call', async (t) => {
     const first = await place(order([...jollof, { name: 'Okro, Fish and Assorted', quantity: 1 }]), 'restart-1', OLD_CALL);
     mod.forgetOrdersForTests(); // the server restarts mid-call
     const again = await place(order([{ name: 'Okro, Fish and Assorted', quantity: 1 }, ...jollof]), 'restart-1', OLD_CALL);
-    assert.equal(again, `This order was already placed as order number ${numberIn(first).split('').join(' ')}. Do not place it again. Tell the caller their order number.`);
+    assert.equal(again, `This order was already placed as order number ${numberIn(first).split('').join(' ')}. Do not place it again. Tell the caller their order number. Only if the caller clearly asks for a second, separate order of the same items, confirm that with them, then call place_order again with repeatOrder set to true.`);
     assert.equal(fakes.telegram.length, 1);
     assert.equal(fakes.sheetReads, 2); // once before the restart, once after
   });

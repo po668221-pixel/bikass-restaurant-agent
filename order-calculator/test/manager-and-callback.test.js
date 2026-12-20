@@ -25,8 +25,9 @@ test('POST /manager-status', async (t) => {
   t.beforeEach(() => fakes.reset());
   t.afterEach(() => t.mock.timers.reset());
 
-  const ask = (callerNumber) => srv.post('/manager-status',
-    toolCall({ reason: 'complaint about delivery' }, { callId: 'mgr-call', callerNumber }));
+  let mgrSeq = 0;
+  const ask = (callerNumber, callId = `mgr-call-${++mgrSeq}`) => srv.post('/manager-status',
+    toolCall({ reason: 'complaint about delivery' }, { callId, callerNumber }));
 
   for (const when of ['morning', 'justBeforeClose']) {
     await t.test(`managers available (${when}): alerts them and logs the caller`, async () => {
@@ -39,7 +40,7 @@ test('POST /manager-status', async (t) => {
       assert.match(fakes.telegram[0].text, /TRANSFER COMING NOW\nCaller: 08031234567\nReason: complaint about delivery/);
       assert.equal(fakes.sheetRows[0].tab, 'Callbacks');
       assert.equal(fakes.sheetRows[0].values[2], '08031234567');
-      assert.equal(fakes.sheetRows[0].values[5], 'mgr-call');
+      assert.match(fakes.sheetRows[0].values[5], /^mgr-call-\d+$/);
     });
   }
 
@@ -47,6 +48,19 @@ test('POST /manager-status', async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: AT.morning });
     await ask(undefined);
     assert.match(fakes.telegram[0].text, /Caller: unknown \(web call\)/);
+  });
+
+  await t.test('only one heads-up per call every 10 minutes', async () => {
+    t.mock.timers.enable({ apis: ['Date'], now: AT.morning });
+    for (let i = 0; i < 3; i++) {
+      const r = await ask('+2348031234567', 'looping-call');
+      assert.match(r.json.results[0].result, /^MANAGER_AVAILABLE\./);
+    }
+    assert.equal(fakes.telegram.length, 1);
+    assert.equal(fakes.sheetRows.length, 1);
+    t.mock.timers.setTime(AT.morning + 11 * 60 * 1000);
+    await ask('+2348031234567', 'looping-call');
+    assert.equal(fakes.telegram.length, 2);
   });
 
   for (const when of ['atClose', 'night', 'early']) {

@@ -50,7 +50,7 @@ test('POST /calculate-total', async (t) => {
   await t.test('returns the total, the spoken total and the lines', async () => {
     const r = await srv.post('/calculate-total', toolCall({
       items: [{ name: 'Fried Rice', quantity: 2 }, { name: 'Nestle Water', quantity: 1 }],
-    }));
+    }, { id: 'tc1' }));
     assert.equal(r.status, 200);
     assert.equal(r.json.results[0].toolCallId, 'tc1');
     const out = JSON.parse(r.json.results[0].result);

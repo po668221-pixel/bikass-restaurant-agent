@@ -25,13 +25,21 @@ const { JWT } = require('google-auth-library');
 const realFetch = globalThis.fetch;
 
 const fakes = {
-  telegram: [], // { chatId, text }
+  telegram: [], // messages Telegram accepted: { chatId, text }
+  telegramAttempts: 0, // every request made, accepted or not
+  telegramFailChats: new Set(), // chats whose messages Telegram refuses
+  // Answers to use, in order, before the normal ones: 'refused' (connection
+  // never opened), 'timeout', or a Telegram reply such as { ok: false, error_code: 500 }.
+  telegramScript: [],
   sheetRows: [], // { tab, values }
   sheetReads: 0,
   telegramOk: true,
   sheetOk: true,
   reset() {
     this.telegram = [];
+    this.telegramAttempts = 0;
+    this.telegramFailChats = new Set();
+    this.telegramScript = [];
     this.sheetRows = [];
     this.sheetReads = 0;
     this.telegramOk = true;
@@ -43,8 +51,17 @@ globalThis.fetch = async (url, opts = {}) => {
   const u = String(url);
   if (u.startsWith('https://api.telegram.org/')) {
     const body = JSON.parse(opts.body);
-    fakes.telegram.push({ chatId: body.chat_id, text: body.text });
-    return { json: async () => (fakes.telegramOk ? { ok: true } : { ok: false, description: 'fake failure' }) };
+    fakes.telegramAttempts += 1;
+    const next = fakes.telegramScript.shift();
+    if (next === 'refused') throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+    if (next === 'timeout') throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    let reply = next;
+    if (!reply) {
+      const ok = fakes.telegramOk && !fakes.telegramFailChats.has(body.chat_id);
+      reply = ok ? { ok: true } : { ok: false, error_code: 400, description: 'fake failure' };
+    }
+    if (reply.ok) fakes.telegram.push({ chatId: body.chat_id, text: body.text });
+    return { status: reply.ok ? 200 : reply.error_code, json: async () => reply };
   }
   throw new Error(`Test tried to reach the network: ${u}`);
 };
@@ -89,9 +106,10 @@ async function startServer() {
 }
 
 // Builds the body Vapi sends: one tool call with the given args.
-// createdAt defaults to now, as for a call that began after the server started.
+// Each call gets its own tool call id. createdAt defaults to now, as for a call that began after the server started.
+let toolCallSeq = 0;
 function toolCall(args, {
-  id = 'tc1', callId = 'call-1', callerNumber, nested = false, asString = false,
+  id = `tc${++toolCallSeq}`, callId = 'call-1', callerNumber, nested = false, asString = false,
   createdAt = new Date().toISOString(),
 } = {}) {
   const a = asString ? JSON.stringify(args) : args;

@@ -22,17 +22,13 @@ For local testing without a secret, start it with `DRY_RUN=true` or
 
 ## Wiring into Vapi
 
-1. Deploy this somewhere reachable over HTTPS (Render, Railway, Vercel, a
-   VPS — anything that can run a small Node/Express app). Not yet deployed.
-2. In Vapi: Dashboard → Tools → Create Tool → Function, name it
-   `calculate_total`, parameters `{ items: [{ name: string, quantity: number }] }`,
-   server URL = your deployed `/calculate-total` endpoint.
-3. Attach the tool to the BIKASS assistant alongside the Google Sheets
-   Add Row tool.
-4. Test with a real call before trusting it — confirm the returned total
-   matches manual math, and confirm an unrecognized item name (e.g. a
-   mis-heard order) produces the "not on the menu" error instead of a
-   wrong number.
+Already deployed on Render (auto-deploys from `master`). In Vapi, the Ada
+assistant uses five tools: `calculate_total` (`/calculate-total`),
+`place_order` (`/place-order`), `check_manager_available`
+(`/manager-status`), `log_callback` (`/log-callback`) and `transferCall`.
+Each of the four server tools must send `Authorization: Bearer <VAPI_TOOL_SECRET>`.
+The old Vapi Google Sheets tool `log_order` is no longer used: orders are
+written to the sheet by `place_order`.
 
 ## The menu-drift risk (read this before editing the menu)
 
@@ -83,9 +79,20 @@ fakes that record what would have been sent. They cover:
   order at 2:05 PM, unique through the day even across restarts. After a
   restart in the middle of a call, the call's earlier orders are read back
   from the Orders tab once, so a re-sent order is still caught.
+- Getting orders to the kitchen: Telegram is tried a second time only when
+  it clearly didn't send (connection never opened, rate limit, server
+  error), never after a timeout, so an order can't arrive twice. If the
+  kitchen group still fails, the managers' group gets it to pass on. If no
+  group gets it, the caller is told a team member will call back instead of
+  being given an order number. Every step has a time limit so Ada always
+  gets an answer inside Vapi's 20 seconds.
+- Repeats: the same tool call sent twice gets the same answer. The same
+  items twice in one call need `repeatOrder: true` (after Ada confirms with
+  the caller) before a second order is placed.
 - Menu drift: the `PRICES` table must match the menu in
-  `bikass_agent_system_prompt.md`. It does not check the xlsx or the live
-  prompt in Vapi.
+  `bikass_agent_system_prompt.md`, and every price spelled out there must
+  match the server's words. It does not check the xlsx or the live prompt
+  in Vapi.
 
 `.claude/settings.json` at the repo root adds a Claude Code Stop hook that
 runs these tests whenever Claude Code is about to finish. If a test fails,
