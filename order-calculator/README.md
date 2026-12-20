@@ -15,6 +15,11 @@ npm start
 
 Listens on port 3000 (or `$PORT`) at `POST /calculate-total`.
 
+Every tool route needs `VAPI_TOOL_SECRET`, sent by Vapi as
+`Authorization: Bearer <secret>`. If it isn't set, the routes answer 503.
+For local testing without a secret, start it with `DRY_RUN=true` or
+`ALLOW_OPEN_TOOLS=true`. Never set `ALLOW_OPEN_TOOLS` on Render.
+
 ## Wiring into Vapi
 
 1. Deploy this somewhere reachable over HTTPS (Render, Railway, Vercel, a
@@ -68,6 +73,12 @@ fakes that record what would have been sent. They cover:
   callback wording, and phone number clean-up.
 - The tool secret: all four tool endpoints
   answer 401 without `VAPI_TOOL_SECRET`.
+- Money safety: prices and totals only ever come from `PRICES` (any price,
+  total, fee or discount sent with a call is ignored), repeated items are
+  merged so the 50 limit can't be dodged and re-sent orders are still
+  caught, at most 30 different items per order, orders of ₦100,000 or more
+  are flagged LARGE ORDER (`LARGE_ORDER_NAIRA`), and names, notes and
+  reasons can't add fake lines to Telegram or run as formulas in the sheet.
 - Menu drift: the `PRICES` table must match the menu in
   `bikass_agent_system_prompt.md`. It does not check the xlsx or the live
   prompt in Vapi.

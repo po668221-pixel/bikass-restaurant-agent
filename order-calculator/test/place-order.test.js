@@ -190,9 +190,10 @@ test('POST /place-order', async (t) => {
     assert.doesNotMatch(resultOf(r), /Order number/);
   });
 
-  await t.test('a crash inside the tool still answers 200 with an error', async () => {
+  await t.test('a blank item is refused instead of crashing', async () => {
     const r = await place({ ...goodOrder, items: [null] });
     assert.equal(r.status, 200);
-    assert.match(resultOf(r), /^Error: Something went wrong placing the order/);
+    assert.equal(resultOf(r), 'Error: An item is missing its name. Confirm the order with the caller, then call place_order again.');
+    assert.equal(fakes.telegram.length, 0);
   });
 });

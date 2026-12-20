@@ -13,6 +13,9 @@ process.env.GOOGLE_SERVICE_ACCOUNT_JSON = JSON.stringify({
   private_key: 'not-a-real-key',
 });
 delete process.env.DRY_RUN;
+// Tests run without a secret unless a test sets one.
+process.env.ALLOW_OPEN_TOOLS = 'true';
+delete process.env.LARGE_ORDER_NAIRA;
 delete process.env.VAPI_TOOL_SECRET;
 delete process.env.MANAGER_OPEN;
 delete process.env.MANAGER_CLOSE;
@@ -95,4 +98,4 @@ function quietConsole(t) {
   for (const k of ['log', 'info', 'error']) t.mock.method(console, k, () => {});
 }
 
-module.exports = { mod, fakes, startServer, toolCall, quietConsole };
+module.exports = { mod, fakes, startServer, toolCall, quietConsole, realFetch };

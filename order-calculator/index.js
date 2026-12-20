@@ -229,29 +229,81 @@ function logRequestShape(route, body) {
   console.info('tool request:', JSON.stringify(summary));
 }
 
+// ---------------------------------------------------------------------------
+// Item checks shared by calculate_total and place_order
+// ---------------------------------------------------------------------------
+// Prices always come from PRICES above. Nothing the model or caller sends
+// (a price, a total, a fee) is ever used, only item names and quantities.
+const MAX_QTY_PER_ITEM = 50;
+const MAX_ORDER_LINES = 30;
+
+// A quantity must be a whole number, sent as a number or as plain digits.
+// "1.5", "two", "0x10", "1e1", true and null are all refused.
+function parseQuantity(q) {
+  if (typeof q === 'number') return Number.isInteger(q) ? q : NaN;
+  if (typeof q === 'string' && /^\s*\d+\s*$/.test(q)) return Number(q);
+  return NaN;
+}
+
 // Checks every item before any maths, so a misheard or missing quantity
-// becomes a question for the caller instead of a wrong total. Quantity
-// limits match place_order (a whole number from 1 to 50).
-function checkItemsForTotal(items) {
-  if (items.length === 0) {
-    return 'Error: no items received. Confirm the order with the caller and try again.';
-  }
+// becomes a question for the caller instead of a wrong total. The same name
+// twice is merged into one line ("1 Jollof" + "1 Jollof" = "2 Jollof"), so
+// a re-sent order is still spotted as a duplicate and the 50 limit can't be
+// dodged by splitting a line.
+// Returns { items } or { error: { kind, name } }.
+function normaliseItems(items) {
+  if (!Array.isArray(items) || items.length === 0) return { error: { kind: 'empty' } };
+  if (items.length > MAX_ORDER_LINES) return { error: { kind: 'tooMany' } };
+  const merged = new Map();
   for (const it of items) {
     if (!it || typeof it !== 'object' || typeof it.name !== 'string' || !it.name.trim()) {
-      return 'Error: an item is missing its name. Confirm the order with the caller and try again.';
+      return { error: { kind: 'noName' } };
     }
-    const q = Number(it.quantity);
-    if (!Number.isInteger(q) || q < 1 || q > 50) {
-      return `Error: the quantity for ${it.name} is not clear. Confirm it with the caller before giving a total.`;
-    }
+    const name = it.name.trim();
+    const q = parseQuantity(it.quantity);
+    if (!Number.isInteger(q) || q < 1 || q > MAX_QTY_PER_ITEM) return { error: { kind: 'quantity', name } };
+    merged.set(name, (merged.get(name) || 0) + q);
   }
-  return null;
+  for (const [name, q] of merged) {
+    if (q > MAX_QTY_PER_ITEM) return { error: { kind: 'quantity', name } };
+  }
+  return { items: [...merged].map(([name, quantity]) => ({ name, quantity })) };
+}
+
+const TOTAL_ERRORS = {
+  empty: () => 'Error: no items received. Confirm the order with the caller and try again.',
+  tooMany: () => `Error: this order has more than ${MAX_ORDER_LINES} different items. Confirm the order with the caller, or offer to pass them to a manager.`,
+  noName: () => 'Error: an item is missing its name. Confirm the order with the caller and try again.',
+  quantity: (name) => `Error: the quantity for ${name} is not clear. Confirm it with the caller before giving a total.`,
+};
+
+const ORDER_ERRORS = {
+  empty: () => 'No items received. Confirm the order with the caller and try again.',
+  tooMany: () => `This order has more than ${MAX_ORDER_LINES} different items. Confirm the order with the caller, or offer to pass them to a manager.`,
+  noName: () => 'An item is missing its name. Confirm the order with the caller, then call place_order again.',
+  quantity: (name) => `The quantity for ${name} is not clear. Confirm it with the caller.`,
+};
+
+// Free text from the call (names, notes, reasons) goes to Telegram and the
+// sheet. Newlines are flattened so it can't add fake lines such as
+// "TOTAL: ₦500" to a kitchen message, and it is cut to a sane length.
+function cleanText(value, max) {
+  let t = String(value ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (t.length > max) t = `${t.slice(0, max - 1)}…`;
+  return t;
+}
+
+// The sheet is written RAW, so a formula is stored as text. This also stops
+// it running if the sheet is ever exported to CSV and opened in Excel.
+function sheetSafe(value) {
+  return typeof value === 'string' && /^[=+\-@]/.test(value) ? `'${value}` : value;
 }
 
 app.post('/calculate-total', requireVapiSecret, (req, res) => {
   logRequestShape('calculate-total', req.body);
 
-  const toolCalls = req.body.message?.toolCallList || [];
+  const list = req.body?.message?.toolCallList;
+  const toolCalls = (Array.isArray(list) ? list : []).filter((c) => c && typeof c === 'object');
 
   const results = toolCalls.map((call) => {
     const rawArgs = call.arguments ?? call.function?.arguments;
@@ -267,10 +319,12 @@ app.post('/calculate-total', requireVapiSecret, (req, res) => {
       return { toolCallId: call.id, result: 'Error: no items array received in tool call.' };
     }
 
-    const itemError = checkItemsForTotal(args.items);
-    if (itemError) return { toolCallId: call.id, result: itemError };
+    const checked = normaliseItems(args.items);
+    if (checked.error) {
+      return { toolCallId: call.id, result: TOTAL_ERRORS[checked.error.kind](checked.error.name) };
+    }
 
-    const { total, lineItems, unknown } = calculateTotal(args.items);
+    const { total, lineItems, unknown } = calculateTotal(checked.items);
 
     if (unknown.length > 0) {
       return {
@@ -297,30 +351,47 @@ app.post('/calculate-total', requireVapiSecret, (req, res) => {
 //   TELEGRAM_MANAGER_CHAT_ID  optional: managers' group for callbacks/transfers
 //   GOOGLE_SERVICE_ACCOUNT_JSON  whole JSON key file of the service account
 //   ORDERS_SHEET_ID           spreadsheet id (needs tabs "Orders" and "Callbacks")
-//   VAPI_TOOL_SECRET          optional: shared secret Vapi sends as a Bearer token
+//   VAPI_TOOL_SECRET          required: shared secret Vapi sends as a Bearer token
+//                             on every tool (without it, tool routes answer 503)
+//   ALLOW_OPEN_TOOLS=true     optional, local testing only: allow calls with no secret set
+//   LARGE_ORDER_NAIRA         optional, default 100000: orders at or above this
+//                             total are flagged for the kitchen to confirm by phone
 //   MANAGER_OPEN / MANAGER_CLOSE  optional, default 09:00 / 20:30 (Nigeria time)
 //   DRY_RUN=true              optional: print instead of sending (local testing)
 const { JWT } = require('google-auth-library');
+const crypto = require('node:crypto');
 
 const TZ = 'Africa/Lagos';
 const DRY_RUN = process.env.DRY_RUN === 'true';
 const MANAGER_OPEN = process.env.MANAGER_OPEN || '09:00';
 const MANAGER_CLOSE = process.env.MANAGER_CLOSE || '20:30';
+// Orders at or above this total are marked LARGE ORDER for the kitchen to
+// confirm by phone before cooking. They are still placed.
+const LARGE_ORDER_NAIRA = Number(process.env.LARGE_ORDER_NAIRA) || 100000;
 
 // --- helpers ---------------------------------------------------------------
 
+// Every tool route needs the shared secret. If VAPI_TOOL_SECRET is missing
+// the routes refuse calls (503) instead of quietly opening up, unless
+// DRY_RUN=true or ALLOW_OPEN_TOOLS=true for local testing.
 function requireVapiSecret(req, res, next) {
   const secret = process.env.VAPI_TOOL_SECRET;
-  if (!secret) return next(); // not set yet: open (local testing)
-  if (req.get('authorization') === `Bearer ${secret}`) return next();
+  if (!secret) {
+    if (DRY_RUN || process.env.ALLOW_OPEN_TOOLS === 'true') return next();
+    console.error('VAPI_TOOL_SECRET is not set: refusing tool calls');
+    return res.status(503).json({ error: 'not configured' });
+  }
+  const got = Buffer.from(req.get('authorization') || '');
+  const want = Buffer.from(`Bearer ${secret}`);
+  if (got.length === want.length && crypto.timingSafeEqual(got, want)) return next();
   return res.status(401).json({ error: 'unauthorized' });
 }
 
 // Same tolerant parsing as /calculate-total: arguments can arrive flat or
 // under .function, and as an object or a JSON string.
 function getToolCalls(body) {
-  const list = body?.message?.toolCallList || [];
-  return list.map((call) => {
+  const list = body?.message?.toolCallList;
+  return (Array.isArray(list) ? list : []).filter((c) => c && typeof c === 'object').map((call) => {
     const raw = call.arguments ?? call.function?.arguments ?? {};
     let args = raw;
     if (typeof raw === 'string') {
@@ -464,23 +535,16 @@ function rememberOrder(callId, entry) {
 // --- tool: place_order ------------------------------------------------------
 
 async function placeOrder(args, info) {
-  if (!args || !Array.isArray(args.items) || args.items.length === 0) {
-    return { error: 'No items received. Confirm the order with the caller and try again.' };
-  }
-  const name = String(args.customerName || '').trim();
+  const checked = normaliseItems(args?.items);
+  if (checked.error) return { error: ORDER_ERRORS[checked.error.kind](checked.error.name) };
+
+  const name = cleanText(args.customerName, 60);
   if (!name) return { error: "Missing the caller's name. Ask for it, then call place_order again." };
 
   const phone = normalisePhone(args.phoneNumber) || normalisePhone(info.callerId);
   if (!phone) return { error: 'The phone number is not valid. Ask the caller to repeat it slowly, then call place_order again.' };
 
-  for (const it of args.items) {
-    const q = Number(it.quantity);
-    if (!Number.isInteger(q) || q < 1 || q > 50) {
-      return { error: `The quantity for ${it.name} is not clear. Confirm it with the caller.` };
-    }
-  }
-
-  const { total, lineItems, unknown } = calculateTotal(args.items);
+  const { total, lineItems, unknown } = calculateTotal(checked.items);
   if (unknown.length > 0) {
     return { error: `These items are not on the menu: ${unknown.join(', ')}. Ask the caller to clarify, then call place_order again.` };
   }
@@ -497,12 +561,17 @@ async function placeOrder(args, info) {
 
   const orderNo = newOrderNo();
   const when = nigeriaNow().stamp;
-  const notes = [String(args.notes || '').trim(), addOnTo ? `ADD-ON to order #${addOnTo}` : '']
-    .filter(Boolean).join(' | ');
+  const large = total >= LARGE_ORDER_NAIRA;
+  const notes = [
+    cleanText(args.notes, 200),
+    addOnTo ? `ADD-ON to order #${addOnTo}` : '',
+    large ? 'LARGE ORDER - confirm by phone' : '',
+  ].filter(Boolean).join(' | ');
   const itemsText = lineItems.map((l) => `${l.quantity} x ${l.name}`).join(', ');
 
   const telegramText = [
     `NEW ORDER #${orderNo} (pickup)${addOnTo ? ` - ADD-ON to #${addOnTo}` : ''}`,
+    large ? `LARGE ORDER (${naira(total)}): call the customer to confirm before cooking.` : null,
     `Name: ${name}`,
     `Phone: ${phone}`,
     '',
@@ -515,7 +584,7 @@ async function placeOrder(args, info) {
 
   const sentToKitchen = await sendTelegram(process.env.TELEGRAM_KITCHEN_CHAT_ID, telegramText);
   const status = sentToKitchen ? 'New' : 'NOT SENT TO KITCHEN - call kitchen';
-  const logged = await appendRow('Orders', [orderNo, when, name, phone, itemsText, total, status, notes, info.callId]);
+  const logged = await appendRow('Orders', [orderNo, when, sheetSafe(name), phone, itemsText, total, status, sheetSafe(notes), info.callId]);
 
   if (!sentToKitchen && !logged) {
     console.error('ORDER NOT DELIVERED ANYWHERE:', JSON.stringify({ orderNo, when, name, phone, itemsText, total, notes }));
@@ -554,13 +623,13 @@ app.post('/manager-status', requireVapiSecret, async (req, res) => {
   const when = nigeriaNow().stamp;
   const results = [];
   for (const call of getToolCalls(req.body)) {
-    const reason = String(call.args?.reason || 'not given').trim();
+    const reason = cleanText(call.args?.reason, 200) || 'not given';
     if (managerAvailable()) {
       const caller = normalisePhone(info.callerId) || 'unknown (web call)';
       await Promise.all([
         sendTelegram(process.env.TELEGRAM_MANAGER_CHAT_ID,
           `TRANSFER COMING NOW\nCaller: ${caller}\nReason: ${reason}\nIf you miss it, please call them back.`),
-        appendRow('Callbacks', [when, '', caller, reason, 'Transferred - call back if missed', info.callId]),
+        appendRow('Callbacks', [when, '', caller, sheetSafe(reason), 'Transferred - call back if missed', info.callId]),
       ]);
       results.push({ toolCallId: call.id, result: 'MANAGER_AVAILABLE. Tell the caller you are connecting them to a manager now, then use the transferCall tool.' });
     } else {
@@ -578,15 +647,15 @@ app.post('/log-callback', requireVapiSecret, async (req, res) => {
   const results = [];
   for (const call of getToolCalls(req.body)) {
     const a = call.args || {};
-    const name = String(a.customerName || '').trim() || 'not given';
+    const name = cleanText(a.customerName, 60) || 'not given';
     const phone = normalisePhone(a.phoneNumber) || normalisePhone(info.callerId);
     if (!phone) {
       results.push({ toolCallId: call.id, result: 'Error: The phone number is not valid. Ask the caller to repeat it slowly, then call log_callback again.' });
       continue;
     }
-    const reason = String(a.reason || 'not given').trim();
+    const reason = cleanText(a.reason, 200) || 'not given';
     const [logged, alerted] = await Promise.all([
-      appendRow('Callbacks', [now.stamp, name, phone, reason, 'To call back', info.callId]),
+      appendRow('Callbacks', [now.stamp, sheetSafe(name), phone, sheetSafe(reason), 'To call back', info.callId]),
       sendTelegram(process.env.TELEGRAM_MANAGER_CHAT_ID,
         `CALLBACK REQUEST\nName: ${name}\nPhone: ${phone}\nReason: ${reason}\nTime: ${now.stamp} (Nigeria)`),
     ]);
@@ -621,6 +690,10 @@ module.exports = {
   app,
   PRICES,
   calculateTotal,
+  normaliseItems,
+  parseQuantity,
+  cleanText,
+  sheetSafe,
   numberToWords,
   totalToNairaWords,
   normalisePhone,
