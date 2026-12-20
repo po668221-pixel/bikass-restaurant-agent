@@ -98,10 +98,44 @@ test('POST /calculate-total', async (t) => {
     assert.equal(JSON.parse(r.json.results[1].result).total, 2400);
   });
 
-  await t.test('stays open without the tool secret, as before', async () => {
+  await t.test('rejects an empty order', async () => {
+    const r = await srv.post('/calculate-total', toolCall({ items: [] }));
+    assert.equal(r.json.results[0].result, 'Error: no items received. Confirm the order with the caller and try again.');
+  });
+
+  for (const quantity of [0, -2, 1.5, 51, 'two', '', null, undefined]) {
+    await t.test(`rejects quantity ${JSON.stringify(quantity) ?? 'missing'} and gives no total`, async () => {
+      const r = await srv.post('/calculate-total', toolCall({
+        items: [{ name: 'Eba', quantity: 1 }, { name: 'Jollof Rice', quantity }],
+      }));
+      assert.equal(r.status, 200);
+      assert.equal(r.json.results[0].result,
+        'Error: the quantity for Jollof Rice is not clear. Confirm it with the caller before giving a total.');
+    });
+  }
+
+  await t.test('accepts whole-number quantities sent as text', async () => {
+    const r = await srv.post('/calculate-total', toolCall({ items: [{ name: 'Eba', quantity: '50' }] }));
+    assert.equal(JSON.parse(r.json.results[0].result).total, 35000);
+  });
+
+  for (const item of [null, 'Eba', {}, { name: '  ', quantity: 1 }, { name: 5, quantity: 1 }]) {
+    await t.test(`rejects item ${JSON.stringify(item)} instead of crashing`, async () => {
+      const r = await srv.post('/calculate-total', toolCall({ items: [item] }));
+      assert.equal(r.status, 200);
+      assert.equal(r.json.results[0].result,
+        'Error: an item is missing its name. Confirm the order with the caller and try again.');
+    });
+  }
+
+  await t.test('needs the tool secret when one is set', async () => {
     process.env.VAPI_TOOL_SECRET = 's3cret';
     t.after(() => { delete process.env.VAPI_TOOL_SECRET; });
-    const r = await srv.post('/calculate-total', toolCall({ items: [{ name: 'Eba', quantity: 1 }] }));
-    assert.equal(r.status, 200);
+    const body = toolCall({ items: [{ name: 'Eba', quantity: 1 }] });
+    assert.equal((await srv.post('/calculate-total', body)).status, 401);
+    assert.equal((await srv.post('/calculate-total', body, { Authorization: 'Bearer wrong' })).status, 401);
+    const ok = await srv.post('/calculate-total', body, { Authorization: 'Bearer s3cret' });
+    assert.equal(ok.status, 200);
+    assert.equal(JSON.parse(ok.json.results[0].result).total, 700);
   });
 });

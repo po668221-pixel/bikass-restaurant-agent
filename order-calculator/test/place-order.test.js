@@ -33,7 +33,7 @@ test('tool secret', async (t) => {
   t.after(() => { delete process.env.VAPI_TOOL_SECRET; });
   t.beforeEach(() => fakes.reset());
 
-  for (const path of ['/place-order', '/manager-status', '/log-callback']) {
+  for (const path of ['/calculate-total', '/place-order', '/manager-status', '/log-callback']) {
     await t.test(`${path} answers 401 without the secret and sends nothing`, async () => {
       const r = await srv.post(path, toolCall(goodOrder, { callId: newCallId() }));
       assert.equal(r.status, 401);

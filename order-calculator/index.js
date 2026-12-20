@@ -229,7 +229,26 @@ function logRequestShape(route, body) {
   console.info('tool request:', JSON.stringify(summary));
 }
 
-app.post('/calculate-total', (req, res) => {
+// Checks every item before any maths, so a misheard or missing quantity
+// becomes a question for the caller instead of a wrong total. Quantity
+// limits match place_order (a whole number from 1 to 50).
+function checkItemsForTotal(items) {
+  if (items.length === 0) {
+    return 'Error: no items received. Confirm the order with the caller and try again.';
+  }
+  for (const it of items) {
+    if (!it || typeof it !== 'object' || typeof it.name !== 'string' || !it.name.trim()) {
+      return 'Error: an item is missing its name. Confirm the order with the caller and try again.';
+    }
+    const q = Number(it.quantity);
+    if (!Number.isInteger(q) || q < 1 || q > 50) {
+      return `Error: the quantity for ${it.name} is not clear. Confirm it with the caller before giving a total.`;
+    }
+  }
+  return null;
+}
+
+app.post('/calculate-total', requireVapiSecret, (req, res) => {
   logRequestShape('calculate-total', req.body);
 
   const toolCalls = req.body.message?.toolCallList || [];
@@ -247,6 +266,9 @@ app.post('/calculate-total', (req, res) => {
     if (!args || !Array.isArray(args.items)) {
       return { toolCallId: call.id, result: 'Error: no items array received in tool call.' };
     }
+
+    const itemError = checkItemsForTotal(args.items);
+    if (itemError) return { toolCallId: call.id, result: itemError };
 
     const { total, lineItems, unknown } = calculateTotal(args.items);
 
@@ -289,7 +311,7 @@ const MANAGER_CLOSE = process.env.MANAGER_CLOSE || '20:30';
 
 function requireVapiSecret(req, res, next) {
   const secret = process.env.VAPI_TOOL_SECRET;
-  if (!secret) return next(); // not set yet: open, like /calculate-total
+  if (!secret) return next(); // not set yet: open (local testing)
   if (req.get('authorization') === `Bearer ${secret}`) return next();
   return res.status(401).json({ error: 'unauthorized' });
 }

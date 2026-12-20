@@ -58,14 +58,15 @@ The tests use Node's built-in test runner, so there are no extra packages.
 They never reach the network: Telegram and Google Sheets are replaced with
 fakes that record what would have been sent. They cover:
 
-- `calculate_total`: the maths, the spoken naira words, unknown items, and
+- `calculate_total`: the maths, the spoken naira words, unknown items,
+  quantities that are zero, negative, not whole or over 50, and
   the different argument shapes Vapi sends.
 - `place_order`: every validation error, the kitchen message and sheet row,
   duplicate and add-on orders, and what happens when Telegram, the sheet or
   both fail.
 - `check_manager_available` and `log_callback`: manager hours (Nigeria time),
   callback wording, and phone number clean-up.
-- The tool secret: `/place-order`, `/manager-status` and `/log-callback`
+- The tool secret: all four tool endpoints
   answer 401 without `VAPI_TOOL_SECRET`.
 - Menu drift: the `PRICES` table must match the menu in
   `bikass_agent_system_prompt.md`. It does not check the xlsx or the live
