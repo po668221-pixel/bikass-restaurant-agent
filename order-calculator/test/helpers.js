@@ -1,0 +1,98 @@
+// Shared setup for the tests. Nothing here touches the network:
+// - Telegram: global fetch is swapped for a fake that records each message.
+// - Google Sheets: JWT.prototype.request is swapped for a fake that records
+//   each appended row, so no Google sign-in happens.
+// Any other outgoing fetch throws, so a test can never call a real service.
+
+process.env.TELEGRAM_BOT_TOKEN = 'test-bot-token';
+process.env.TELEGRAM_KITCHEN_CHAT_ID = '-100kitchen';
+process.env.TELEGRAM_MANAGER_CHAT_ID = '-100manager';
+process.env.ORDERS_SHEET_ID = 'test-sheet-id';
+process.env.GOOGLE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+  client_email: 'test@example.iam.gserviceaccount.com',
+  private_key: 'not-a-real-key',
+});
+delete process.env.DRY_RUN;
+delete process.env.VAPI_TOOL_SECRET;
+delete process.env.MANAGER_OPEN;
+delete process.env.MANAGER_CLOSE;
+
+const { JWT } = require('google-auth-library');
+
+const realFetch = globalThis.fetch;
+
+const fakes = {
+  telegram: [], // { chatId, text }
+  sheetRows: [], // { tab, values }
+  telegramOk: true,
+  sheetOk: true,
+  reset() {
+    this.telegram = [];
+    this.sheetRows = [];
+    this.telegramOk = true;
+    this.sheetOk = true;
+  },
+};
+
+globalThis.fetch = async (url, opts = {}) => {
+  const u = String(url);
+  if (u.startsWith('https://api.telegram.org/')) {
+    const body = JSON.parse(opts.body);
+    fakes.telegram.push({ chatId: body.chat_id, text: body.text });
+    return { json: async () => (fakes.telegramOk ? { ok: true } : { ok: false, description: 'fake failure' }) };
+  }
+  throw new Error(`Test tried to reach the network: ${u}`);
+};
+
+JWT.prototype.request = async function fakeRequest(opts) {
+  const m = decodeURIComponent(opts.url).match(/\/values\/([^!]+)!A1:append/);
+  if (!m) throw new Error(`Unexpected Google request in test: ${opts.url}`);
+  if (!fakes.sheetOk) throw new Error('fake sheet failure');
+  fakes.sheetRows.push({ tab: m[1], values: opts.data.values[0] });
+  return { data: {} };
+};
+
+const mod = require('../index.js');
+
+// Starts the app on a free port and returns a helper that POSTs a Vapi-style
+// tool call to it.
+async function startServer() {
+  const server = await new Promise((resolve) => {
+    const s = mod.app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  async function post(path, body, headers = {}) {
+    const r = await realFetch(base + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await r.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch (e) { /* not JSON */ }
+    return { status: r.status, json, text };
+  }
+
+  return { server, post, close: () => new Promise((r) => server.close(r)) };
+}
+
+// Builds the body Vapi sends: one tool call with the given args.
+function toolCall(args, { id = 'tc1', callId = 'call-1', callerNumber, nested = false, asString = false } = {}) {
+  const a = asString ? JSON.stringify(args) : args;
+  const call = nested ? { id, function: { arguments: a } } : { id, arguments: a };
+  return {
+    message: {
+      call: { id: callId, customer: callerNumber ? { number: callerNumber } : undefined },
+      toolCallList: [call],
+    },
+  };
+}
+
+// Silences the app's console output during a test, so expected errors
+// (like "Telegram error") don't clutter the results.
+function quietConsole(t) {
+  for (const k of ['log', 'info', 'error']) t.mock.method(console, k, () => {});
+}
+
+module.exports = { mod, fakes, startServer, toolCall, quietConsole };

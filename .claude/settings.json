@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR/order-calculator\" && { [ -d node_modules ] || npm install --no-audit --no-fund >&2; } && npm test >&2 || exit 2",
+            "timeout": 180
+          }
+        ]
+      }
+    ]
+  }
+}

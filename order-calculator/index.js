@@ -588,5 +588,19 @@ app.post('/log-callback', requireVapiSecret, async (req, res) => {
 // /calculate-total (observed live: a 20000ms webhook timeout mid-call).
 app.get('/health', (req, res) => res.status(200).send('ok'));
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`order-calculator listening on ${PORT}`));
+// Only listen when run directly (npm start / Render). When the tests
+// require() this file they get the app without opening a port.
+if (require.main === module) {
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => console.log(`order-calculator listening on ${PORT}`));
+}
+
+module.exports = {
+  app,
+  PRICES,
+  calculateTotal,
+  numberToWords,
+  totalToNairaWords,
+  normalisePhone,
+  spokenTime,
+};
