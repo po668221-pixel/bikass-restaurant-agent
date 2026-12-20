@@ -403,7 +403,11 @@ function getToolCalls(body) {
 
 function callInfo(body) {
   const call = body?.message?.call || {};
-  return { callId: call.id || 'web-or-test', callerId: call.customer?.number || '' };
+  return {
+    callId: call.id || 'web-or-test',
+    callerId: call.customer?.number || '',
+    callCreatedAt: call.createdAt || '',
+  };
 }
 
 function nigeriaNow() {
@@ -418,6 +422,9 @@ function nigeriaNow() {
   return {
     stamp: `${parts.year}-${parts.month}-${parts.day} ${hour}:${parts.minute}`,
     minutes: Number(hour) * 60 + Number(parts.minute),
+    hhmm: `${hour}${parts.minute}`,
+    // Lagos is a whole number of hours from UTC, so the seconds match.
+    seconds: d.getUTCSeconds(),
   };
 }
 
@@ -513,15 +520,44 @@ async function appendRow(tab, values) {
 // twice with the same items, the kitchen only gets the order once.
 const recentOrders = new Map(); // callId -> [{ orderNo, itemsKey, total }]
 const usedOrderNos = new Map(); // orderNo -> time used
+const sheetChecked = new Map(); // callId -> time its earlier orders were read from the sheet
+const PROCESS_STARTED = Date.now();
 
-function newOrderNo() {
+// Order numbers are the Nigeria time of the order (HHMM) plus one digit,
+// e.g. 14053 for an order at 2:05 PM. The clock keeps them unique through
+// the day, even after a restart, without reading the sheet. The last digit
+// starts at the 6-second slot within the minute (0-9) and moves on if that
+// one is taken, so a clash needs two orders in the same 6 seconds on either
+// side of a restart. Ten orders in one minute go on to two digits (100010).
+function newOrderNo(now) {
   const cutoff = Date.now() - 12 * 60 * 60 * 1000;
   for (const [no, t] of usedOrderNos) if (t < cutoff) usedOrderNos.delete(no);
-  for (let i = 0; i < 50; i++) {
-    const no = String(100 + Math.floor(Math.random() * 900));
-    if (!usedOrderNos.has(no)) { usedOrderNos.set(no, Date.now()); return no; }
+  const take = (no) => { usedOrderNos.set(no, Date.now()); return no; };
+  const slot = Math.floor(now.seconds / 6);
+  for (let i = 0; i < 10; i++) {
+    const no = `${now.hhmm}${(slot + i) % 10}`;
+    if (!usedOrderNos.has(no)) return take(no);
   }
-  return String(Date.now()).slice(-4);
+  for (let i = 10; i < 100; i++) {
+    const no = `${now.hhmm}${i}`;
+    if (!usedOrderNos.has(no)) return take(no);
+  }
+  return take(`${now.hhmm}${100 + Math.floor(Math.random() * 900)}`);
+}
+
+function itemsKeyOf(lineItems) {
+  return lineItems.map((l) => `${l.quantity}x${l.name}`).sort().join('|');
+}
+
+// Turns the sheet's items text ("2 x Jollof Rice, 1 x Okro, Fish and
+// Assorted") back into the same key. Menu names can contain ", " but never
+// ", <number> x ", so that is where one item ends.
+function itemsKeyFromText(text) {
+  const lines = [];
+  for (const m of String(text || '').matchAll(/(\d+) x (.+?)(?=, \d+ x |$)/g)) {
+    lines.push({ quantity: Number(m[1]), name: m[2] });
+  }
+  return lines.length ? itemsKeyOf(lines) : '';
 }
 
 function rememberOrder(callId, entry) {
@@ -530,6 +566,48 @@ function rememberOrder(callId, entry) {
   recentOrders.set(callId, list);
   const cutoff = Date.now() - 3 * 60 * 60 * 1000;
   for (const [id, l] of recentOrders) if (l[l.length - 1].at < cutoff) recentOrders.delete(id);
+  for (const [id, t] of sheetChecked) if (t < cutoff) sheetChecked.delete(id);
+}
+
+async function readOrderRows() {
+  if (DRY_RUN) return [];
+  try {
+    const range = encodeURIComponent('Orders!A:I');
+    const r = await getSheetsClient().request({
+      url: `https://sheets.googleapis.com/v4/spreadsheets/${process.env.ORDERS_SHEET_ID}/values/${range}`,
+      method: 'GET',
+      timeout: 4000,
+    });
+    return r?.data?.values || [];
+  } catch (e) {
+    console.error('Reading earlier orders from the sheet failed:', e.message);
+    return null;
+  }
+}
+
+// A restart wipes the memory above. For a call that began before this
+// server started, its earlier orders may be missing, so read them back from
+// the Orders tab once, before placing its first order here. Calls that began
+// after the start (nearly all of them) skip this and pay no extra time. If
+// the sheet can't be read, the order still goes through.
+async function recoverEarlierOrders(info) {
+  if (info.callId === 'web-or-test' || recentOrders.has(info.callId) || sheetChecked.has(info.callId)) return;
+  const began = Date.parse(info.callCreatedAt);
+  if (Number.isFinite(began) && began >= PROCESS_STARTED) return;
+  sheetChecked.set(info.callId, Date.now());
+  const rows = await readOrderRows();
+  for (const row of rows || []) {
+    if (String(row[8] ?? '') !== info.callId) continue;
+    const itemsKey = itemsKeyFromText(row[4]);
+    if (itemsKey) rememberOrder(info.callId, { orderNo: String(row[0]), itemsKey, total: Number(row[5]) });
+  }
+}
+
+// For tests: forget everything, as a restart would.
+function forgetOrdersForTests() {
+  recentOrders.clear();
+  usedOrderNos.clear();
+  sheetChecked.clear();
 }
 
 // --- tool: place_order ------------------------------------------------------
@@ -549,7 +627,8 @@ async function placeOrder(args, info) {
     return { error: `These items are not on the menu: ${unknown.join(', ')}. Ask the caller to clarify, then call place_order again.` };
   }
 
-  const itemsKey = lineItems.map((l) => `${l.quantity}x${l.name}`).sort().join('|');
+  const itemsKey = itemsKeyOf(lineItems);
+  await recoverEarlierOrders(info);
   const earlier = recentOrders.get(info.callId) || [];
   if (info.callId !== 'web-or-test') {
     const dup = earlier.find((o) => o.itemsKey === itemsKey);
@@ -559,8 +638,9 @@ async function placeOrder(args, info) {
   }
   const addOnTo = info.callId !== 'web-or-test' && earlier.length ? earlier[earlier.length - 1].orderNo : '';
 
-  const orderNo = newOrderNo();
-  const when = nigeriaNow().stamp;
+  const now = nigeriaNow();
+  const orderNo = newOrderNo(now);
+  const when = now.stamp;
   const large = total >= LARGE_ORDER_NAIRA;
   const notes = [
     cleanText(args.notes, 200),
@@ -694,6 +774,8 @@ module.exports = {
   parseQuantity,
   cleanText,
   sheetSafe,
+  itemsKeyFromText,
+  forgetOrdersForTests,
   numberToWords,
   totalToNairaWords,
   normalisePhone,

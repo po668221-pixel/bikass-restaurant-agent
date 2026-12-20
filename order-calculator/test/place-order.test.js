@@ -60,7 +60,7 @@ test('POST /place-order', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: MORNING });
   const srv = await startServer();
   t.after(srv.close);
-  t.beforeEach(() => fakes.reset());
+  t.beforeEach(() => { fakes.reset(); mod.forgetOrdersForTests(); });
 
   const place = (args, opts = {}) => srv.post('/place-order', toolCall(args, { callId: newCallId(), ...opts }));
   const resultOf = (r) => r.json.results[0].result;
@@ -70,9 +70,9 @@ test('POST /place-order', async (t) => {
     const r = await place(goodOrder, { callId });
     assert.equal(r.status, 200);
     const result = resultOf(r);
-    assert.match(result, /^Order placed\. Order number: \d \d \d\. Total: eight thousand, eight hundred naira\./);
+    assert.match(result, /^Order placed\. Order number: 1 0 0 0 0\. Total: eight thousand, eight hundred naira\./);
 
-    const orderNo = result.match(/Order number: (\d) (\d) (\d)/).slice(1).join('');
+    const orderNo = '10000';
 
     assert.equal(fakes.telegram.length, 1);
     const msg = fakes.telegram[0];
@@ -152,7 +152,7 @@ test('POST /place-order', async (t) => {
   await t.test('marks a second, different order in the same call as an add-on', async () => {
     const callId = newCallId();
     const first = resultOf(await place(goodOrder, { callId }));
-    const firstNo = first.match(/Order number: (\d) (\d) (\d)/).slice(1).join('');
+    const firstNo = first.match(/Order number: ([\d ]+)\./)[1].replace(/ /g, '');
     await place({ ...goodOrder, items: [{ name: 'Can Coke', quantity: 1 }], notes: 'no ice' }, { callId });
     assert.equal(fakes.telegram.length, 2);
     assert.match(fakes.telegram[1].text, new RegExp(` - ADD-ON to #${firstNo}\\n`));

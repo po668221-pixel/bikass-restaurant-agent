@@ -79,6 +79,10 @@ fakes that record what would have been sent. They cover:
   caught, at most 30 different items per order, orders of ₦100,000 or more
   are flagged LARGE ORDER (`LARGE_ORDER_NAIRA`), and names, notes and
   reasons can't add fake lines to Telegram or run as formulas in the sheet.
+- Order numbers: the Nigeria time (HHMM) plus a digit, e.g. `14055` for an
+  order at 2:05 PM, unique through the day even across restarts. After a
+  restart in the middle of a call, the call's earlier orders are read back
+  from the Orders tab once, so a re-sent order is still caught.
 - Menu drift: the `PRICES` table must match the menu in
   `bikass_agent_system_prompt.md`. It does not check the xlsx or the live
   prompt in Vapi.

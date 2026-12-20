@@ -27,11 +27,13 @@ const realFetch = globalThis.fetch;
 const fakes = {
   telegram: [], // { chatId, text }
   sheetRows: [], // { tab, values }
+  sheetReads: 0,
   telegramOk: true,
   sheetOk: true,
   reset() {
     this.telegram = [];
     this.sheetRows = [];
+    this.sheetReads = 0;
     this.telegramOk = true;
     this.sheetOk = true;
   },
@@ -48,6 +50,12 @@ globalThis.fetch = async (url, opts = {}) => {
 };
 
 JWT.prototype.request = async function fakeRequest(opts) {
+  if (opts.method === 'GET' && decodeURIComponent(opts.url).includes('/values/Orders!A:I')) {
+    fakes.sheetReads += 1;
+    if (!fakes.sheetOk) throw new Error('fake sheet failure');
+    // The real API returns every cell as text.
+    return { data: { values: fakes.sheetRows.filter((r) => r.tab === 'Orders').map((r) => r.values.map(String)) } };
+  }
   const m = decodeURIComponent(opts.url).match(/\/values\/([^!]+)!A1:append/);
   if (!m) throw new Error(`Unexpected Google request in test: ${opts.url}`);
   if (!fakes.sheetOk) throw new Error('fake sheet failure');
@@ -81,12 +89,16 @@ async function startServer() {
 }
 
 // Builds the body Vapi sends: one tool call with the given args.
-function toolCall(args, { id = 'tc1', callId = 'call-1', callerNumber, nested = false, asString = false } = {}) {
+// createdAt defaults to now, as for a call that began after the server started.
+function toolCall(args, {
+  id = 'tc1', callId = 'call-1', callerNumber, nested = false, asString = false,
+  createdAt = new Date().toISOString(),
+} = {}) {
   const a = asString ? JSON.stringify(args) : args;
   const call = nested ? { id, function: { arguments: a } } : { id, arguments: a };
   return {
     message: {
-      call: { id: callId, customer: callerNumber ? { number: callerNumber } : undefined },
+      call: { id: callId, createdAt, customer: callerNumber ? { number: callerNumber } : undefined },
       toolCallList: [call],
     },
   };
